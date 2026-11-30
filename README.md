@@ -1,5 +1,7 @@
 # Quiz Platform
 
+> 状态：线上运行 · https://quiz-platform-fbxp.onrender.com/ · 最后提交 2026-11-27 · 分支 master
+
 模块化题库与随机刷题平台。
 
 相比 `quiz-maker`，这个版本把后端 API、数据仓库、AI 识别服务和前端页面拆开，后续更适合继续加功能。
