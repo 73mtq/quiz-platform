@@ -25,6 +25,8 @@ const pageTitle = String(cli.title || "").trim();
 const autoNotes = !cli.noAutoNotes;
 const requireExplanations = Boolean(cli.requireExplanations);
 const legacyProgressUrl = String(cli.legacyProgressUrl || "").trim();
+const syncUrl = String(cli.syncUrl || "").trim();
+const syncFallbackUrl = String(cli.syncFallbackUrl || "").trim();
 const storageKey = String(cli.storageKey || "").trim()
   || (courseName ? `quiz-html-progress-${encodeURIComponent(courseName)}-v1` : "maogai-quiz-html-progress-maogai-only-v1");
 const settingsKey = String(cli.settingsKey || "").trim()
@@ -68,6 +70,8 @@ const payload = {
     progressFileName: resolvedTitle.replace(/题库离线刷题$/, "题库") + "刷题进度",
     autoNotes,
     legacyProgressUrl,
+    syncUrl,
+    syncFallbackUrl,
     explanationCount,
     memoryTipCount,
     generatedAt: new Date().toISOString(),
@@ -931,6 +935,7 @@ async function verifyOutput(file, expectedPayload) {
 
 function renderHtml(data) {
   const safeData = JSON.stringify(data).replace(/</g, "\\u003c");
+  const hasSync = Boolean(data.metadata.syncUrl || data.metadata.syncFallbackUrl);
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -948,7 +953,7 @@ function renderHtml(data) {
       <div class="hero-copy">
         <p class="eyebrow">Quiz Platform · 学习终端</p>
         <h1>${escapeHtmlText(data.metadata.courseName || "课程题库")}<br><span class="hl">随机刷题</span></h1>
-        <p class="hero-desc">${data.metadata.totalQuestions} 道题、逐题解析、错题重练；进度保存在当前手机浏览器。</p>
+        <p class="hero-desc">${data.metadata.totalQuestions} 道题、逐题解析、错题重练；${hasSync ? "进度保存在本机并支持多端云同步。" : "进度保存在当前手机浏览器。"}</p>
       </div>
       <div class="hero-side">
         <div class="hero-stickers" aria-hidden="true">
@@ -980,6 +985,13 @@ function renderHtml(data) {
     </section>
 
     <p id="storageWarning" class="status" style="display:none;color:var(--danger)">当前浏览器禁止写入本地存储，本次进度不会自动保存；请用“导出进度”备份。</p>
+    <div id="syncBar" class="sync-bar" style="display:none" aria-live="polite">
+      <span id="syncStatusText" class="sync-status-text"></span>
+      <div class="sync-bar-actions">
+        <button id="syncInitBtn" type="button" style="display:none">上传本机进度到云端</button>
+        <button id="syncRefreshBtn" class="ghost" type="button" style="display:none">刷新同步</button>
+      </div>
+    </div>
 
     <nav class="tabs" aria-label="页面">
       <button class="active" data-tab="practicePanel" type="button">刷题</button>
@@ -1104,6 +1116,25 @@ function standaloneAppendix() {
     color: var(--danger);
     font-weight: 700;
   }
+  .sync-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 0 0 14px;
+    padding: 10px 12px;
+    border: 2px solid var(--ink);
+    background: var(--card);
+    box-shadow: var(--shadow-pixel-sm);
+    font-size: 13px;
+  }
+  .sync-bar.is-needs-init { border-color: var(--accent); background: var(--accent-soft); }
+  .sync-bar.is-error { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+  .sync-bar.is-synced { border-color: var(--success); background: var(--success-soft); }
+  .sync-status-text { flex: 1; min-width: 200px; line-height: 1.5; }
+  .sync-bar-actions, .data-sync-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .data-sync-actions { margin-top: 8px; }
   .toolbar-meta { color: var(--muted); }
   @media (max-width: 760px) {
     .course-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1457,6 +1488,9 @@ function clientApp() {
   const embedded = JSON.parse(document.getElementById("quiz-data").textContent);
   const STORAGE_KEY = embedded.metadata.storageKey || "maogai-quiz-html-progress-maogai-only-v1";
   const SETTINGS_KEY = embedded.metadata.settingsKey || "maogai-quiz-html-settings-v1";
+  const SYNC_META_KEY = `${STORAGE_KEY}:sync-v1`;
+  const PRE_SYNC_BACKUP_KEY = `${STORAGE_KEY}:pre-sync-backup-v1`;
+  const SYNC_ENDPOINT = resolveSyncEndpoint();
   const BANK_RENDER_LIMIT = 120;
   const EXAM_MODES = new Set(["exam", "exam-wrong"]);
   const baseState = {
@@ -1469,6 +1503,11 @@ function clientApp() {
   }
   const embeddedProgressSignature = buildEmbeddedProgressSignature();
   let activeProgressSignature = "";
+  const syncMeta = loadSyncMeta();
+  let syncQueue = Promise.resolve();
+  let syncDebounceTimer = null;
+  let lastPullAt = 0;
+  const syncUiState = { status: "idle", text: "", showInit: false, showRefresh: false };
 
   const settings = loadSettings();
   const optionOrders = new Map();
@@ -1782,7 +1821,466 @@ function clientApp() {
   }
 
   function persistState() {
-    writeStorage(STORAGE_KEY, JSON.stringify(buildProgressPayload()));
+    if (writeStorage(STORAGE_KEY, JSON.stringify(buildProgressPayload()))) {
+      onLocalProgressChanged();
+    }
+  }
+
+  function resolveSyncEndpoint() {
+    const primary = String(embedded.metadata.syncUrl || "").trim();
+    const fallback = String(embedded.metadata.syncFallbackUrl || "").trim();
+    if (!primary && !fallback) return "";
+    if (typeof location === "undefined" || location.protocol === "file:") return "";
+    if (String(location.hostname || "").endsWith(".github.io") && fallback) return fallback;
+    return primary || fallback;
+  }
+
+  function loadSyncMeta() {
+    const saved = readJson(SYNC_META_KEY, {});
+    return {
+      syncedRevision: Number(saved?.syncedRevision) || 0,
+      dirty: Boolean(saved?.dirty),
+      lastSyncedAt: String(saved?.lastSyncedAt || "")
+    };
+  }
+
+  function saveSyncMeta() {
+    writeStorage(SYNC_META_KEY, JSON.stringify(syncMeta));
+  }
+
+  function enqueueSync(task) {
+    const run = syncQueue.then(task, task);
+    syncQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function fetchSyncJson(url, options = {}) {
+    let attempt = 0;
+    while (true) {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 65000) : null;
+      try {
+        const response = await fetch(url, {
+          ...options,
+          cache: "no-store",
+          signal: controller ? controller.signal : undefined
+        });
+        const text = await response.text();
+        let payload = {};
+        if (text) {
+          try {
+            payload = JSON.parse(text);
+          } catch {
+            throw new Error(`云端返回非 JSON 响应（HTTP ${response.status}）`);
+          }
+        }
+        if (response.status >= 500 && attempt < 1) {
+          attempt += 1;
+          await sleepMs(500);
+          continue;
+        }
+        if (!response.ok && response.status !== 409) {
+          throw new Error(payload.error || `请求失败（HTTP ${response.status}）`);
+        }
+        return { status: response.status, ok: response.ok, payload };
+      } catch (error) {
+        const retryable = error?.name === "AbortError" || error instanceof TypeError;
+        if (retryable && attempt < 1) {
+          attempt += 1;
+          await sleepMs(500);
+          continue;
+        }
+        if (error?.name === "AbortError") {
+          throw new Error("请求超时（65 秒）");
+        }
+        throw error;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+  }
+
+  function setSyncUi({ status, text, showInit = false, showRefresh = false }) {
+    syncUiState.status = status;
+    syncUiState.text = text;
+    syncUiState.showInit = showInit;
+    syncUiState.showRefresh = showRefresh;
+    const bar = $("#syncBar");
+    if (bar) {
+      bar.style.display = SYNC_ENDPOINT ? "" : "none";
+      bar.className = `sync-bar${status ? ` is-${status}` : ""}`;
+    }
+    const textEl = $("#syncStatusText");
+    if (textEl) textEl.textContent = text;
+    const initBtn = $("#syncInitBtn");
+    if (initBtn) initBtn.style.display = showInit ? "" : "none";
+    const refreshBtn = $("#syncRefreshBtn");
+    if (refreshBtn) refreshBtn.style.display = showRefresh ? "" : "none";
+    if ($("#dataPanel")?.classList.contains("active")) renderDataPanel();
+  }
+
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function parseIsoMs(value) {
+    const ms = Date.parse(String(value || ""));
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function maxIsoTime(a, b) {
+    const msA = parseIsoMs(a);
+    const msB = parseIsoMs(b);
+    if (!msA && !msB) return "";
+    return msA >= msB ? String(a || "") : String(b || "");
+  }
+
+  function mergeConflictingProgress(local, remote) {
+    const safeLocal = isPlainObject(local) ? local : {};
+    const safeRemote = isPlainObject(remote) ? remote : {};
+    const preferLocal = parseIsoMs(safeLocal.savedAt || safeLocal.exportedAt) >= parseIsoMs(safeRemote.savedAt || safeRemote.exportedAt);
+
+    const localQuestions = isPlainObject(safeLocal.questionProgress) ? safeLocal.questionProgress : {};
+    const remoteQuestions = isPlainObject(safeRemote.questionProgress) ? safeRemote.questionProgress : {};
+    const questionProgress = {};
+    for (const questionId of new Set([...Object.keys(remoteQuestions), ...Object.keys(localQuestions)])) {
+      const lp = localQuestions[questionId];
+      const rp = remoteQuestions[questionId];
+      if (!lp) { questionProgress[questionId] = rp; continue; }
+      if (!rp) { questionProgress[questionId] = lp; continue; }
+      const lr = normalizeReviewState(lp.review);
+      const rr = normalizeReviewState(rp.review);
+      const lt = parseIsoMs(lr.lastAnsweredAt);
+      const rt = parseIsoMs(rr.lastAnsweredAt);
+      const localWins = lt !== rt ? lt > rt : preferLocal;
+      const winnerPatch = localWins ? lp : rp;
+      const winnerReview = localWins ? lr : rr;
+      questionProgress[questionId] = {
+        wrongCount: Math.max(Number(lp.wrongCount) || 0, Number(rp.wrongCount) || 0),
+        correctCount: Math.max(Number(lp.correctCount) || 0, Number(rp.correctCount) || 0),
+        bookmarked: Boolean(winnerPatch.bookmarked),
+        review: {
+          ...winnerReview,
+          lastAnsweredAt: maxIsoTime(lr.lastAnsweredAt, rr.lastAnsweredAt),
+          lastWrongAt: maxIsoTime(lr.lastWrongAt, rr.lastWrongAt),
+          lastCorrectAt: maxIsoTime(lr.lastCorrectAt, rr.lastCorrectAt)
+        }
+      };
+    }
+
+    const localPractices = isPlainObject(safeLocal.practices) ? safeLocal.practices : {};
+    const remotePractices = isPlainObject(safeRemote.practices) ? safeRemote.practices : {};
+    const practices = {};
+    for (const courseId of new Set([...Object.keys(remotePractices), ...Object.keys(localPractices)])) {
+      const lpr = localPractices[courseId];
+      const rpr = remotePractices[courseId];
+      if (!lpr) { practices[courseId] = rpr; continue; }
+      if (!rpr) { practices[courseId] = lpr; continue; }
+      const base = preferLocal ? { ...lpr } : { ...rpr };
+      base.totalAnswered = Math.max(Number(lpr.totalAnswered) || 0, Number(rpr.totalAnswered) || 0);
+      base.totalCorrect = Math.max(Number(lpr.totalCorrect) || 0, Number(rpr.totalCorrect) || 0);
+      practices[courseId] = base;
+    }
+
+    const primary = preferLocal ? safeLocal : safeRemote;
+    const secondary = preferLocal ? safeRemote : safeLocal;
+    return {
+      version: Number(primary.version || secondary.version) || 1,
+      bankHash: String(primary.bankHash || secondary.bankHash || ""),
+      coreHash: String(primary.coreHash || secondary.coreHash || ""),
+      savedAt: new Date().toISOString(),
+      activeCourseId: String(primary.activeCourseId || secondary.activeCourseId || ""),
+      practices,
+      questionProgress,
+      embeddedProgressSignature: String(primary.embeddedProgressSignature || secondary.embeddedProgressSignature || "")
+    };
+  }
+
+  function applyRemoteProgress(remoteProgress) {
+    const payload = {
+      ...clone(remoteProgress || {}),
+      embeddedProgressSignature
+    };
+    if (!writeStorage(STORAGE_KEY, JSON.stringify(payload))) return false;
+    activeProgressSignature = embeddedProgressSignature;
+    optionOrders.clear();
+    runtime.state = hydrateState();
+    clearCurrentAnswer();
+    const course = activeCourse();
+    if (course.practice.lastAnswer?.questionId === course.practice.currentQuestionId) {
+      runtime.answerFeedback = course.practice.lastAnswer;
+      runtime.selectedAnswers = course.practice.lastAnswer.selectedAnswers || [];
+      runtime.submittedQuestionId = course.practice.lastAnswer.questionId;
+    }
+    runtime.questionHistory = course.practice.historyIds || [];
+    runtime.practiceMode = course.practice.mode === "exam-wrong" ? "wrong" : course.practice.mode || runtime.practiceMode;
+    renderApp();
+    updatePrevBtn();
+    setupExamTimer();
+    return true;
+  }
+
+  function onLocalProgressChanged() {
+    if (!SYNC_ENDPOINT) return;
+    if (syncMeta.syncedRevision > 0) {
+      syncMeta.dirty = true;
+      saveSyncMeta();
+      setSyncUi({ status: "syncing", text: "本机进度待同步到云端…", showInit: false, showRefresh: true });
+      scheduleSyncPush(350);
+    }
+  }
+
+  function scheduleSyncPush(delayMs = 350) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = setTimeout(() => {
+      syncDebounceTimer = null;
+      enqueueSync(() => pushToCloudInternal({ force: false }));
+    }, delayMs);
+  }
+
+  async function pullFromCloud({ manual = false } = {}) {
+    if (!SYNC_ENDPOINT) return;
+    lastPullAt = Date.now();
+    setSyncUi({
+      status: "syncing",
+      text: manual ? "正在从云端刷新进度…" : "正在检查云端同步进度…",
+      showInit: false,
+      showRefresh: false
+    });
+    try {
+      const res = await fetchSyncJson(`${SYNC_ENDPOINT}?key=${encodeURIComponent(STORAGE_KEY)}`);
+      const remote = res.payload || {};
+      if (!remote.exists) {
+        if (syncMeta.syncedRevision > 0) {
+          syncMeta.syncedRevision = 0;
+          syncMeta.dirty = false;
+          saveSyncMeta();
+        }
+        setSyncUi({
+          status: "needs-init",
+          text: "云端尚无同步进度。请在要保留进度的设备（如电脑端）点击“上传本机进度到云端”，其他设备刷新后会自动同步。",
+          showInit: true,
+          showRefresh: true
+        });
+        return;
+      }
+
+      const remoteRevision = Number(remote.revision) || 1;
+      if (syncMeta.syncedRevision === 0) {
+        const existingLocal = readJson(STORAGE_KEY, null);
+        if (hasProgressData(existingLocal)) {
+          writeStorage(PRE_SYNC_BACKUP_KEY, JSON.stringify({
+            backedUpAt: new Date().toISOString(),
+            progress: existingLocal
+          }));
+        }
+        applyRemoteProgress(remote.progress);
+        syncMeta.syncedRevision = remoteRevision;
+        syncMeta.dirty = false;
+        syncMeta.lastSyncedAt = new Date().toISOString();
+        saveSyncMeta();
+        setSyncUi({
+          status: "synced",
+          text: `已从云端同步进度（版本 ${remoteRevision}）`,
+          showInit: false,
+          showRefresh: true
+        });
+        return;
+      }
+
+      if (remoteRevision > syncMeta.syncedRevision) {
+        if (syncMeta.dirty) {
+          const merged = mergeConflictingProgress(buildProgressPayload(), remote.progress);
+          applyRemoteProgress(merged);
+          syncMeta.syncedRevision = remoteRevision;
+          syncMeta.dirty = true;
+          saveSyncMeta();
+          await pushToCloudInternal({ force: false });
+          return;
+        }
+        applyRemoteProgress(remote.progress);
+        syncMeta.syncedRevision = remoteRevision;
+        syncMeta.dirty = false;
+        syncMeta.lastSyncedAt = new Date().toISOString();
+        saveSyncMeta();
+        setSyncUi({
+          status: "synced",
+          text: `已同步云端最新进度（版本 ${remoteRevision}）`,
+          showInit: false,
+          showRefresh: true
+        });
+        return;
+      }
+
+      syncMeta.lastSyncedAt = new Date().toISOString();
+      saveSyncMeta();
+      setSyncUi({
+        status: "synced",
+        text: `云端已同步（版本 ${syncMeta.syncedRevision}）`,
+        showInit: false,
+        showRefresh: true
+      });
+    } catch (error) {
+      setSyncUi({
+        status: "error",
+        text: `云端同步暂不可用：${error.message || "网络或数据库错误"}（当前仅保存在本机）`,
+        showInit: syncMeta.syncedRevision === 0,
+        showRefresh: true
+      });
+    }
+  }
+
+  async function pushToCloudInternal({ force = false, initializing = false, attempt = 0 } = {}) {
+    if (!SYNC_ENDPOINT) return false;
+    setSyncUi({
+      status: "syncing",
+      text: initializing ? "正在上传本机进度到云端…" : "正在同步进度到云端…",
+      showInit: false,
+      showRefresh: false
+    });
+    try {
+      const localPayload = buildProgressPayload();
+      const body = {
+        key: STORAGE_KEY,
+        progress: localPayload,
+        baseRevision: force ? null : (initializing ? 0 : syncMeta.syncedRevision),
+        force
+      };
+      const res = await fetchSyncJson(SYNC_ENDPOINT, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body)
+      });
+
+      if (res.status === 409) {
+        const remote = res.payload || {};
+        if (initializing) {
+          if (confirm("云端刚刚已有其他设备上传了进度。点击“确定”从云端同步该进度，点击“取消”保留本机状态。")) {
+            applyRemoteProgress(remote.progress);
+            syncMeta.syncedRevision = Number(remote.revision) || 1;
+            syncMeta.dirty = false;
+            syncMeta.lastSyncedAt = new Date().toISOString();
+            saveSyncMeta();
+            setSyncUi({
+              status: "synced",
+              text: `已从云端同步进度（版本 ${syncMeta.syncedRevision}）`,
+              showInit: false,
+              showRefresh: true
+            });
+          } else {
+            setSyncUi({
+              status: "needs-init",
+              text: "云端已有进度，当前暂未同步。",
+              showInit: false,
+              showRefresh: true
+            });
+          }
+          return false;
+        }
+        if (!remote.exists) {
+          syncMeta.syncedRevision = 0;
+          syncMeta.dirty = false;
+          saveSyncMeta();
+          setSyncUi({
+            status: "needs-init",
+            text: "云端尚无同步进度。请在要保留进度的设备点击“上传本机进度到云端”。",
+            showInit: true,
+            showRefresh: true
+          });
+          return false;
+        }
+        if (attempt < 2) {
+          const merged = mergeConflictingProgress(localPayload, remote.progress);
+          applyRemoteProgress(merged);
+          syncMeta.syncedRevision = Number(remote.revision) || syncMeta.syncedRevision;
+          syncMeta.dirty = true;
+          saveSyncMeta();
+          return pushToCloudInternal({ force: false, initializing: false, attempt: attempt + 1 });
+        }
+        throw new Error("云端版本冲突，请点击“刷新同步”后重试");
+      }
+
+      const nextRev = Number(res.payload?.revision) || 1;
+      syncMeta.syncedRevision = nextRev;
+      syncMeta.dirty = false;
+      syncMeta.lastSyncedAt = new Date().toISOString();
+      saveSyncMeta();
+      setSyncUi({
+        status: "synced",
+        text: `云端已同步（版本 ${nextRev}）`,
+        showInit: false,
+        showRefresh: true
+      });
+      return true;
+    } catch (error) {
+      setSyncUi({
+        status: "error",
+        text: `同步失败：${error.message || "网络或数据库错误"}（进度已保存在本机）`,
+        showInit: initializing || syncMeta.syncedRevision === 0,
+        showRefresh: true
+      });
+      return false;
+    }
+  }
+
+  function flushPendingSyncOnHide() {
+    if (!SYNC_ENDPOINT || !syncMeta.dirty || syncMeta.syncedRevision <= 0) return;
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+    const bodyText = JSON.stringify({
+      key: STORAGE_KEY,
+      progress: buildProgressPayload(),
+      baseRevision: syncMeta.syncedRevision,
+      force: false
+    });
+    const byteLength = typeof TextEncoder === "function"
+      ? new TextEncoder().encode(bodyText).length
+      : bodyText.length;
+    if (byteLength <= 60000 && typeof fetch === "function") {
+      fetch(SYNC_ENDPOINT, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: bodyText,
+        keepalive: true,
+        cache: "no-store"
+      }).then(async (response) => {
+        if (!response.ok) return;
+        const result = await response.json().catch(() => null);
+        if (result && Number(result.revision)) {
+          syncMeta.syncedRevision = Number(result.revision);
+          syncMeta.dirty = false;
+          syncMeta.lastSyncedAt = new Date().toISOString();
+          saveSyncMeta();
+        }
+      }).catch(() => {});
+      return;
+    }
+    enqueueSync(() => pushToCloudInternal({ force: false }));
+  }
+
+  function bindSyncLifecycle() {
+    if (!SYNC_ENDPOINT) return;
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        flushPendingSyncOnHide();
+        return;
+      }
+      if (document.visibilityState === "visible" && Date.now() - lastPullAt >= 3000) {
+        enqueueSync(() => (syncMeta.dirty && syncMeta.syncedRevision > 0
+          ? pushToCloudInternal({ force: false })
+          : pullFromCloud({ manual: false })));
+      }
+    });
+    window.addEventListener("pagehide", flushPendingSyncOnHide);
+    window.addEventListener("online", () => {
+      enqueueSync(() => (syncMeta.dirty && syncMeta.syncedRevision > 0
+        ? pushToCloudInternal({ force: false })
+        : pullFromCloud({ manual: false })));
+    });
   }
 
   function normalizeReviewState(review = {}) {
@@ -2766,6 +3264,16 @@ function clientApp() {
           ${runtime.state.courses.map((course) => `<div class="course-pill">${escapeHtml(course.name)}：${course.questions.length} 题</div>`).join("")}
         </div>
       </div>
+      ${SYNC_ENDPOINT ? `
+      <div class="data-block">
+        <p><strong>多端云同步</strong>：${escapeHtml(syncUiState.text || "已启用")}</p>
+        <p>已同步版本：${syncMeta.syncedRevision || 0}；最近同步：${escapeHtml(syncMeta.lastSyncedAt ? new Date(syncMeta.lastSyncedAt).toLocaleString("zh-CN") : "尚未同步")}${syncMeta.dirty ? "（有未上传更改）" : ""}</p>
+        <div class="data-sync-actions">
+          <button id="dataSyncPullBtn" class="ghost" type="button">立即从云端同步</button>
+          <button id="dataSyncForcePushBtn" class="ghost" type="button">用本机进度覆盖云端</button>
+        </div>
+      </div>
+      ` : ""}
       <div class="data-block">
         <button id="resetProgressBtn" class="ghost" type="button">清空本机进度</button>
       </div>
@@ -2907,6 +3415,20 @@ function clientApp() {
 
     $("#dataPanel").addEventListener("click", (event) => {
       if (event.target.id === "resetProgressBtn") resetProgress();
+      if (event.target.id === "dataSyncPullBtn") enqueueSync(() => pullFromCloud({ manual: true }));
+      if (event.target.id === "dataSyncForcePushBtn") {
+        if (confirm("确认用当前设备的进度直接覆盖云端进度？")) {
+          enqueueSync(() => pushToCloudInternal({ force: true }));
+        }
+      }
+    });
+    $("#syncInitBtn")?.addEventListener("click", () => {
+      enqueueSync(() => pushToCloudInternal({ force: false, initializing: true }));
+    });
+    $("#syncRefreshBtn")?.addEventListener("click", () => {
+      enqueueSync(() => (syncMeta.dirty && syncMeta.syncedRevision > 0
+        ? pushToCloudInternal({ force: false })
+        : pullFromCloud({ manual: true })));
     });
     $("#exportProgressBtn").addEventListener("click", exportProgress);
     $("#importProgressBtn").addEventListener("click", () => $("#progressFileInput").click());
@@ -2971,7 +3493,10 @@ function clientApp() {
   }
 
   function resetProgress() {
-    if (!confirm("确认清空当前浏览器里的答题进度、错题和收藏？题库文件本身不会改变。")) return;
+    const syncNotice = SYNC_ENDPOINT && syncMeta.syncedRevision > 0
+      ? "若已开启云同步，云端进度也会同步清空。"
+      : "";
+    if (!confirm(`确认清空当前浏览器里的答题进度、错题和收藏？题库文件本身不会改变。${syncNotice}`)) return;
     if (!writeStorage(STORAGE_KEY, JSON.stringify({
       version: 1,
       bankHash: embedded.metadata.questionBankSha256,
@@ -2989,6 +3514,7 @@ function clientApp() {
     runtime.state = hydrateState();
     clearCurrentAnswer();
     runtime.questionHistory = [];
+    onLocalProgressChanged();
     renderApp();
     updatePrevBtn();
     setupExamTimer();
@@ -3024,6 +3550,7 @@ function clientApp() {
     runtime.state = hydrateState();
     clearCurrentAnswer();
     runtime.questionHistory = [];
+    onLocalProgressChanged();
     renderApp();
     updatePrevBtn();
     setupExamTimer();
@@ -3104,6 +3631,7 @@ function clientApp() {
   }
 
   bind();
+  bindSyncLifecycle();
   const course = activeCourse();
   if (course.practice.lastAnswer?.questionId === course.practice.currentQuestionId) {
     runtime.answerFeedback = course.practice.lastAnswer;
@@ -3114,6 +3642,9 @@ function clientApp() {
   renderApp();
   updatePrevBtn();
   setupExamTimer();
+  if (SYNC_ENDPOINT) {
+    enqueueSync(() => pullFromCloud({ manual: false }));
+  }
 }
 
 function escapeHtmlText(value) {

@@ -169,6 +169,22 @@ test("SQL 仓库迁移、高频写入、缓存失效与恢复", { skip }, async 
     assert.equal(restoredRow.rows[0].data.courses.length, 2);
     assert.equal(restoredRow.rows[0].data.courses[0].practice.roundNo, 2);
 
+    const nsEmpty = await second.getStandaloneProgress("ns-test-key");
+    assert.deepEqual(nsEmpty, { exists: false, revision: 0, updatedAt: "", progress: null });
+    const nsInit = await second.saveStandaloneProgress("ns-test-key", { version: 1, practices: {}, questionProgress: { q1: { correctCount: 1 } } }, { baseRevision: 0 });
+    assert.equal(nsInit.conflict, false);
+    assert.equal(nsInit.revision, 1);
+    const nsConflict = await second.saveStandaloneProgress("ns-test-key", { version: 1, practices: {}, questionProgress: {} }, { baseRevision: 0 });
+    assert.equal(nsConflict.conflict, true);
+    assert.equal(nsConflict.revision, 1);
+    const nsForced = await second.saveStandaloneProgress("ns-test-key", { version: 1, practices: {}, questionProgress: { q2: { wrongCount: 1 } } }, { baseRevision: 0, force: true });
+    assert.equal(nsForced.conflict, false);
+    assert.equal(nsForced.revision, 2);
+    const nsLoaded = await second.getStandaloneProgress("ns-test-key");
+    assert.equal(nsLoaded.exists, true);
+    assert.equal(nsLoaded.revision, 2);
+    assert.equal(nsLoaded.progress.questionProgress.q2.wrongCount, 1);
+
     await second.close();
     await repository.close();
     repository = null;

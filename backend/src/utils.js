@@ -14,9 +14,10 @@ export function httpError(status, message) {
   return error;
 }
 
-export async function sendJson(req, res, status, payload) {
+export async function sendJson(req, res, status, payload, extraHeaders = {}) {
   await sendBody(req, res, status, "application/json; charset=utf-8", Buffer.from(JSON.stringify(payload), "utf8"), {
-    "cache-control": "no-store"
+    "cache-control": "no-store",
+    ...extraHeaders
   });
 }
 

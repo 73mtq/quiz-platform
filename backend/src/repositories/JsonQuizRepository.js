@@ -12,10 +12,12 @@ import {
 export class JsonQuizRepository {
   constructor(filePath) {
     this.filePath = filePath;
+    this.standaloneProgressPath = path.join(path.dirname(filePath), "standalone-progress.json");
     this.backupLimit = 80;
     this._cache = null;
     this._revision = 0;
     this._writeQueue = Promise.resolve();
+    this._standaloneQueue = Promise.resolve();
   }
 
   /** 读取只读状态引用；调用方不得修改返回值 */
@@ -293,5 +295,101 @@ export class JsonQuizRepository {
       .forEach((backup) => {
         fs.unlink(backup.file).catch(() => {});
       });
+  }
+
+  async _readStandaloneStore() {
+    let content;
+    try {
+      content = await fs.readFile(this.standaloneProgressPath, "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT") return { records: {} };
+      throw error;
+    }
+    const parsed = JSON.parse(content.replace(/^\uFEFF/, ""));
+    return {
+      records: parsed && typeof parsed.records === "object" && !Array.isArray(parsed.records)
+        ? parsed.records
+        : {}
+    };
+  }
+
+  async _writeStandaloneStore(store) {
+    await fs.mkdir(path.dirname(this.standaloneProgressPath), { recursive: true });
+    const tempPath = `${this.standaloneProgressPath}.tmp`;
+    await fs.writeFile(tempPath, `${JSON.stringify(store, null, 2)}\n`, "utf8");
+    await fs.rename(tempPath, this.standaloneProgressPath);
+  }
+
+  async getStandaloneProgress(key) {
+    await this._standaloneQueue;
+    const store = await this._readStandaloneStore();
+    const entry = store.records[key];
+    if (!entry) {
+      return { exists: false, revision: 0, updatedAt: "", progress: null };
+    }
+    return {
+      exists: true,
+      revision: Number(entry.revision) || 1,
+      updatedAt: String(entry.updatedAt || ""),
+      progress: entry.progress || null
+    };
+  }
+
+  async saveStandaloneProgress(key, progress, { baseRevision = null, force = false } = {}) {
+    const hasBaseRevision = baseRevision !== null && baseRevision !== undefined;
+    const run = this._standaloneQueue.then(async () => {
+      const store = await this._readStandaloneStore();
+      const existing = store.records[key];
+
+      if (!existing) {
+        if (!force && hasBaseRevision && Number(baseRevision) !== 0) {
+          return { conflict: true, exists: false, revision: 0, updatedAt: "", progress: null };
+        }
+        const now = new Date().toISOString();
+        const nextEntry = {
+          revision: 1,
+          updatedAt: now,
+          progress
+        };
+        store.records[key] = nextEntry;
+        await this._writeStandaloneStore(store);
+        return {
+          conflict: false,
+          exists: true,
+          revision: 1,
+          updatedAt: now,
+          progress
+        };
+      }
+
+      const currentRevision = Number(existing.revision) || 1;
+      if (!force && hasBaseRevision && Number(baseRevision) !== currentRevision) {
+        return {
+          conflict: true,
+          exists: true,
+          revision: currentRevision,
+          updatedAt: String(existing.updatedAt || ""),
+          progress: existing.progress || null
+        };
+      }
+
+      const now = new Date().toISOString();
+      const nextRevision = currentRevision + 1;
+      store.records[key] = {
+        revision: nextRevision,
+        updatedAt: now,
+        progress
+      };
+      await this._writeStandaloneStore(store);
+      return {
+        conflict: false,
+        exists: true,
+        revision: nextRevision,
+        updatedAt: now,
+        progress
+      };
+    });
+    this._standaloneQueue = run.then(() => undefined, () => undefined);
+    return run;
   }
 }

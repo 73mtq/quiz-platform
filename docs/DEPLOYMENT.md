@@ -261,9 +261,11 @@ npm run build:ns-pages
 4. npm run build:ns-pages 更新静态产物。
 5. 推送 origin/master。
 
-### 进度
+### 进度与多端同步
 
-手机浏览器 localStorage，键为 national-security-quiz-progress-v1；导出进度与导入进度用于换手机和备份。清除浏览器站点数据会丢失进度。
+浏览器 localStorage 键为 `national-security-quiz-progress-v1`，同时页面会连接 `/api/standalone-progress`（在 PostgreSQL 模式写入独立表 `standalone_progress`，不依赖 `quiz_data`；本地 JSON 模式写入 `data/standalone-progress.json`）进行电脑端与手机端双向自动同步，并保留“导出进度”与“导入进度”用于备份。
+
+为保护已有设备进度，云端尚无记录时不会自动上传；需先在要保留进度的设备点击“上传本机进度到云端”，其他设备刷新后自动同步。若遇到并发修改导致版本冲突（HTTP 409），页面会自动按题目最新作答时间与较大计次合并后重试。
 
 题库哈希变化时，页面先按题目 ID 合并本地 practices 与 questionProgress，保留仍然存在的题目进度；只有完全无法匹配时才回退到内嵌初始进度。
 

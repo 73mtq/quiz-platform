@@ -30,8 +30,128 @@ export class SqlQuizRepository {
     this._initPromise = null;
     this._layoutReady = false;
     this._layoutPromise = null;
+    this._standaloneTableReady = false;
+    this._standaloneTablePromise = null;
     this._cache = null;
     this._data = null;
+  }
+
+  async _ensureStandaloneTable() {
+    if (this._standaloneTableReady) return;
+    if (!this._standaloneTablePromise) {
+      this._standaloneTablePromise = (async () => {
+        await this.pool.query(`
+          CREATE TABLE IF NOT EXISTS standalone_progress (
+            storage_key TEXT PRIMARY KEY,
+            payload JSONB NOT NULL,
+            revision BIGINT NOT NULL DEFAULT 1,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )
+        `);
+        this._standaloneTableReady = true;
+      })().catch((error) => {
+        this._standaloneTablePromise = null;
+        throw error;
+      });
+    }
+    await this._standaloneTablePromise;
+  }
+
+  async getStandaloneProgress(key) {
+    await this._ensureStandaloneTable();
+    const result = await this.pool.query(
+      "SELECT payload, revision, updated_at FROM standalone_progress WHERE storage_key = $1",
+      [key]
+    );
+    if (!result.rows.length) {
+      return { exists: false, revision: 0, updatedAt: "", progress: null };
+    }
+    const row = result.rows[0];
+    return {
+      exists: true,
+      revision: Number(row.revision) || 1,
+      updatedAt: toIsoString(row.updated_at),
+      progress: row.payload || null
+    };
+  }
+
+  async saveStandaloneProgress(key, progress, { baseRevision = null, force = false } = {}) {
+    await this._ensureStandaloneTable();
+    const hasBaseRevision = baseRevision !== null && baseRevision !== undefined;
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      let selected = await client.query(
+        "SELECT payload, revision, updated_at FROM standalone_progress WHERE storage_key = $1 FOR UPDATE",
+        [key]
+      );
+
+      if (!selected.rows.length) {
+        if (!force && hasBaseRevision && Number(baseRevision) !== 0) {
+          await client.query("COMMIT");
+          return { conflict: true, exists: false, revision: 0, updatedAt: "", progress: null };
+        }
+        const inserted = await client.query(
+          `INSERT INTO standalone_progress (storage_key, payload, revision, updated_at)
+           VALUES ($1, $2, 1, NOW())
+           ON CONFLICT (storage_key) DO NOTHING
+           RETURNING revision, updated_at`,
+          [key, JSON.stringify(progress)]
+        );
+        if (inserted.rows.length) {
+          await client.query("COMMIT");
+          return {
+            conflict: false,
+            exists: true,
+            revision: Number(inserted.rows[0].revision) || 1,
+            updatedAt: toIsoString(inserted.rows[0].updated_at),
+            progress
+          };
+        }
+        selected = await client.query(
+          "SELECT payload, revision, updated_at FROM standalone_progress WHERE storage_key = $1 FOR UPDATE",
+          [key]
+        );
+      }
+
+      const row = selected.rows[0];
+      const currentRevision = Number(row.revision) || 1;
+      if (!force && hasBaseRevision && Number(baseRevision) !== currentRevision) {
+        await client.query("COMMIT");
+        return {
+          conflict: true,
+          exists: true,
+          revision: currentRevision,
+          updatedAt: toIsoString(row.updated_at),
+          progress: row.payload || null
+        };
+      }
+
+      const updated = await client.query(
+        `UPDATE standalone_progress
+         SET payload = $2, revision = revision + 1, updated_at = NOW()
+         WHERE storage_key = $1
+         RETURNING revision, updated_at`,
+        [key, JSON.stringify(progress)]
+      );
+      await client.query("COMMIT");
+      return {
+        conflict: false,
+        exists: true,
+        revision: Number(updated.rows[0].revision) || currentRevision + 1,
+        updatedAt: toIsoString(updated.rows[0].updated_at),
+        progress
+      };
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // 连接已经断开时保留原始错误
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   /** 初始化数据库表与列 */
@@ -519,6 +639,12 @@ function applyStats(question, patch) {
     bookmarked: Boolean(patch?.bookmarked),
     review: normalizeReviewState(patch?.review)
   };
+}
+
+function toIsoString(value) {
+  if (!value) return "";
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
 }
 
 function applyPatchToCachedState(state, courseId, practice, questionId, question) {

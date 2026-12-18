@@ -22,7 +22,7 @@
   - 题目收藏（星标收藏，支持筛选）
 - **复习分析**：统计待清错题、反复错、多选错题与已掌握题目，按薄弱板块给出复习顺序
 - **解析与速记**：可批量生成每题解析和速记提示，也可手动编辑
-- **数据同步**：动态版支持 PostgreSQL 数据库；国家安全教育静态版把进度保存在当前手机浏览器，支持导出和导入
+- **数据同步**：动态版支持 PostgreSQL 数据库；国家安全教育静态版把进度保存在浏览器 `localStorage`，并通过 `/api/standalone-progress` 同步到 PostgreSQL 实现电脑与手机多端同步，同时保留导出和导入备份
 - **答题统计**：记录正确率、错题次数等
 
 ## 启动
@@ -124,7 +124,8 @@ npm run build:ns-pages  # 生成 docs/index.html，推送后 GitHub Pages 自动
 - Render 镜像：<https://quiz-platform-fbxp.onrender.com/national-security.html>（旧域名，无数据库；免费实例休眠后首次打开约 1 分钟）
 - 内容源：`content/national-security/course.json`
 - 解析批次：`content/national-security/explanations/batch-*.json`
-- 进度保存在手机浏览器的 localStorage；页面提供“导出进度”和“导入进度”。
+- 进度保存在浏览器 localStorage，同时通过 `/api/standalone-progress`（对应 PostgreSQL 独立表 `standalone_progress`）在电脑端与手机端之间自动同步；页面仍提供“导出进度”和“导入进度”。
+- 首次启用多端同步时云端不会自动写入空或旧设备进度，需先在保留进度的设备（如电脑端）点击顶部“上传本机进度到云端”，其他设备刷新后会自动拉取并保持同步。
 - 页面顶部“导入旧版进度”可以导入旧版 Supabase 中已有的国家安全教育答题记录。
 - `render.yaml` 也保留 Render Static Site 配置，可在 Render 控制台创建镜像站。
 - 旧 Render Web Service 继续使用 Supabase，属于旧版入口；国家安全教育以静态站为准。

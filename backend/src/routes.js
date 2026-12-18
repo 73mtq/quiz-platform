@@ -4,6 +4,7 @@ import zlib from "node:zlib";
 import { promisify } from "node:util";
 import { frontendDir } from "./config.js";
 import { applyStudyNotesToState } from "./services/StudyNoteGenerator.js";
+import { validateStandaloneProgressPayload, validateStorageKey } from "./services/StandaloneProgressSync.js";
 import { compactStatePayload } from "./repositories/StateShape.js";
 import {
   areChoiceAnswerSetsEqual,
@@ -32,6 +33,12 @@ const mimeTypes = {
 };
 
 const PRACTICE_MODES = new Set(["all", "count", "wrong", "exam", "exam-wrong"]);
+const STANDALONE_CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "content-type",
+  "access-control-max-age": "86400"
+};
 const staticCache = new Map();
 const STATIC_CACHE_LIMIT = 32;
 const gzipAsync = promisify(zlib.gzip);
@@ -54,8 +61,45 @@ export function createRouter({ repository, aiService }) {
 }
 
 async function handleApi(req, res, url, repository, aiService) {
+  const extraHeaders = url.pathname === "/api/standalone-progress" ? STANDALONE_CORS_HEADERS : {};
   try {
+    if (req.method === "OPTIONS" && url.pathname === "/api/standalone-progress") {
+      res.writeHead(204, { ...STANDALONE_CORS_HEADERS, "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+
     const body = req.method === "POST" ? parseBody(await readBody(req)) : {};
+
+    if (req.method === "GET" && url.pathname === "/api/standalone-progress") {
+      const key = validateStorageKey(url.searchParams.get("key"));
+      if (!key) throw httpError(400, "缺少或非法的同步键");
+      const result = await repository.getStandaloneProgress(key);
+      await sendJson(req, res, 200, result, extraHeaders);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/standalone-progress") {
+      const key = validateStorageKey(body.key);
+      if (!key) throw httpError(400, "缺少或非法的同步键");
+      const progress = validateStandaloneProgressPayload(body.progress);
+      let baseRevision = null;
+      if (body.baseRevision !== null && body.baseRevision !== undefined) {
+        const parsedRevision = Number(body.baseRevision);
+        if (!Number.isInteger(parsedRevision) || parsedRevision < 0) {
+          throw httpError(400, "baseRevision 必须是非负整数");
+        }
+        baseRevision = parsedRevision;
+      }
+      const force = Boolean(body.force);
+      const result = await repository.saveStandaloneProgress(key, progress, { baseRevision, force });
+      if (result.conflict) {
+        await sendJson(req, res, 409, { error: "云端已有更新进度", ...result }, extraHeaders);
+        return;
+      }
+      await sendJson(req, res, 200, result, extraHeaders);
+      return;
+    }
 
     if (req.method === "GET" && url.pathname === "/api/state") {
       const state = await repository.readState();
@@ -429,9 +473,9 @@ async function handleApi(req, res, url, repository, aiService) {
       return;
     }
 
-    await sendJson(req, res, 404, { error: "API not found" });
+    await sendJson(req, res, 404, { error: "API not found" }, extraHeaders);
   } catch (error) {
-    await sendJson(req, res, error.statusCode || 500, { error: error.message || "服务器错误" });
+    await sendJson(req, res, error.statusCode || 500, { error: error.message || "服务器错误" }, extraHeaders);
   }
 }
 
